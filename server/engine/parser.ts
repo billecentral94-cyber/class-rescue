@@ -277,37 +277,54 @@ function sanitizeLLMResult(
   };
 }
 
+function getGeminiCandidateModels(): string[] {
+  const custom = process.env.GEMINI_MODEL?.trim();
+  const defaults = [
+    'gemini-3.5-flash-lite',
+    'gemini-3.1-flash-lite',
+    'gemini-2.5-flash',
+    'gemini-3.8-flash',
+  ];
+  return custom ? [custom, ...defaults.filter((m) => m !== custom)] : defaults;
+}
+
 async function tryGemini(rawText: string, resources: Resource[]): Promise<ParsedDisruptionInput | null> {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey) return null;
 
-  try {
-    const prompt = buildExtractionPrompt(rawText, resources);
-    const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${encodeURIComponent(
-        apiKey
-      )}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: prompt }] }],
-          generationConfig: { responseMimeType: 'application/json', temperature: 0 },
-        }),
-        signal: AbortSignal.timeout(7000),
+  const prompt = buildExtractionPrompt(rawText, resources);
+  for (const model of getGeminiCandidateModels()) {
+    try {
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+          model
+        )}:generateContent?key=${encodeURIComponent(apiKey)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [{ parts: [{ text: prompt }] }],
+            generationConfig: { responseMimeType: 'application/json', temperature: 0 },
+          }),
+          signal: AbortSignal.timeout(7000),
+        }
+      );
+      if (!res.ok) {
+        continue;
       }
-    );
-    if (!res.ok) return null;
-    const data = (await res.json()) as {
-      candidates?: { content?: { parts?: { text?: string }[] } }[];
-    };
-    const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
-    if (!text) return null;
-    const parsed = JSON.parse(text.replace(/```json|```/g, '').trim()) as LLMExtractionJSON;
-    return sanitizeLLMResult(parsed, resources, 'gemini');
-  } catch {
-    return null;
+      const data = (await res.json()) as {
+        candidates?: { content?: { parts?: { text?: string }[] } }[];
+      };
+      const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
+      if (!text) continue;
+      const parsed = JSON.parse(text.replace(/```json|```/g, '').trim()) as LLMExtractionJSON;
+      const sanitized = sanitizeLLMResult(parsed, resources, 'gemini');
+      if (sanitized) return sanitized;
+    } catch {
+      continue;
+    }
   }
+  return null;
 }
 
 async function tryGroq(rawText: string, resources: Resource[]): Promise<ParsedDisruptionInput | null> {
