@@ -3,4 +3,6 @@ dist
 dist-server
 .env
 data/state.json
+data/chaos.json
+data/*.tmp
 *.log
