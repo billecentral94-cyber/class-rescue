@@ -176,3 +176,50 @@ export const fetchAIExplanation = (payload: {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
   });
+
+export const addResource = (payload: {
+  name: string;
+  type: 'teacher' | 'room';
+  roomKind?: 'classroom' | 'lab';
+  preferredSubjects?: string[];
+}) =>
+  reqJson<StatePayload>('/api/resources', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+
+export const deleteResource = (id: string) =>
+  reqJson<StatePayload>(`/api/resources/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+
+export const toggleAvailability = (payload: {
+  resourceId: string;
+  slot: TimeSlot;
+  free: boolean;
+}) =>
+  reqJson<StatePayload>('/api/availability', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+
+export const addTimetableEntry = (payload: {
+  slot: TimeSlot;
+  className: string;
+  subject: string;
+  teacherId: string;
+  roomId: string;
+  requiresLab: boolean;
+}) =>
+  reqJson<StatePayload>('/api/timetable', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+
+export const deleteTimetableEntry = (id: string) =>
+  reqJson<StatePayload>(`/api/timetable/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });

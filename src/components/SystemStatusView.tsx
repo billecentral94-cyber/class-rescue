@@ -37,7 +37,7 @@ export function SystemStatusView({ appState, health, onRollback }: Props) {
             Security &amp; Limits
           </div>
           <ul className="text-xs text-slate-600 space-y-1">
-            <li>Coordinator Auth Token: <strong>{health?.authRequired ? 'Enforced' : 'Open (Demo Mode)'}</strong></li>
+            <li>Coordinator Auth Token: <strong>{health?.authRequired ? 'Enforced' : 'Open (Unrestricted)'}</strong></li>
             <li>Rate Limit: <strong>{health?.limits.rateLimitPerMinute ?? 180}/min</strong></li>
             <li>Max Batch Size: <strong>{health?.limits.maxBatchScenarios ?? 60}</strong></li>
             <li>Max Adversarial Evals: <strong>{health?.limits.maxAdversarialEvaluations ?? 160}</strong></li>
@@ -62,8 +62,8 @@ export function SystemStatusView({ appState, health, onRollback }: Props) {
         <div className="space-y-2.5">
           <div className="rounded-xl border border-slate-200 p-3 flex items-center justify-between text-xs bg-slate-50">
             <div>
-              <span className="font-bold text-slate-900">v1 — Baseline AIgnite 2026 PDF Sample</span>
-              <p className="text-slate-500">Original 4-row timetable &amp; exact availability table</p>
+              <span className="font-bold text-slate-900">v1 — Baseline Department Schedule</span>
+              <p className="text-slate-500">Initial committed schedule &amp; availability matrix</p>
             </div>
             {appState.version !== 1 && (
               <button

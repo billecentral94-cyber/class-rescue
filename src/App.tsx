@@ -7,6 +7,7 @@ import {
   Check,
   CheckCircle2,
   ClipboardCopy,
+  Database,
   Flame,
   FlaskConical,
   History,
@@ -46,14 +47,16 @@ import {
 import { BatchCompareView } from './components/BatchCompareView';
 import { ChaosSimulatorView } from './components/ChaosSimulatorView';
 import { ImpactRadarView } from './components/ImpactRadarView';
+import { ManageTimetableView } from './components/ManageTimetableView';
 import { OptimizerView } from './components/OptimizerView';
 import { ResilienceDashboardView } from './components/ResilienceDashboardView';
 import { SystemStatusView } from './components/SystemStatusView';
 
-type TabKey = 'rescue' | 'chaos' | 'batch' | 'resilience' | 'radar' | 'optimizer' | 'status';
+type TabKey = 'rescue' | 'manage' | 'chaos' | 'batch' | 'resilience' | 'radar' | 'optimizer' | 'status';
 
 const TABS: { key: TabKey; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
   { key: 'rescue', label: 'Live Rescue', icon: ShieldCheck },
+  { key: 'manage', label: 'Manage Schedule', icon: Database },
   { key: 'chaos', label: 'Chaos Simulator', icon: Flame },
   { key: 'batch', label: 'Batch & Compare', icon: Layers },
   { key: 'resilience', label: 'Resilience', icon: Activity },
@@ -202,7 +205,7 @@ export default function App() {
       setInput('');
       setAckIncomplete(false);
       setRefreshKey((k) => k + 1);
-      showToast('Reset to original AIgnite 2026 sample timetable.');
+      showToast('Restored baseline department schedule.');
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Reset failed.');
     } finally {
@@ -316,7 +319,7 @@ export default function App() {
               className="inline-flex items-center gap-1.5 text-xs font-medium px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 transition"
             >
               <RefreshCw className="w-3.5 h-3.5" />
-              Reset Sample
+              Reset Baseline
             </button>
           </div>
         </div>
@@ -357,6 +360,18 @@ export default function App() {
             <XCircle className="w-4 h-4 mt-0.5 shrink-0" />
             <span>{error}</span>
           </div>
+        )}
+
+        {activeTab === 'manage' && (
+          <ManageTimetableView
+            appState={state}
+            onStateUpdated={(nextState, nextVal, msg) => {
+              setState(nextState);
+              setValidation(nextVal);
+              setRefreshKey((k) => k + 1);
+              showToast(msg);
+            }}
+          />
         )}
 
         {activeTab === 'chaos' && (
@@ -945,9 +960,9 @@ export default function App() {
                 </section>
 
                 <section className="bg-white rounded-2xl border border-slate-200 shadow-sm p-5">
-                  <h2 className="text-sm font-bold text-slate-900 mb-1">Free Periods Table</h2>
+                  <h2 className="text-sm font-bold text-slate-900 mb-1">Resource Availability Matrix</h2>
                   <p className="text-[11px] text-slate-500 mb-3">
-                    Resources are strictly free <strong>only</strong> during periods listed here (PDF rule).
+                    Resources are treated as free <strong>only</strong> during explicitly registered periods. Edit in Manage Schedule.
                   </p>
 
                   <div className="overflow-x-auto">

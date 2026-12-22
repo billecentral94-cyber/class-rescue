@@ -24,6 +24,8 @@ import { STRATEGY_WEIGHTS, solveDisruption } from './engine/solver.js';
 import { validateTimetable } from './engine/validator.js';
 import { cancelBatchJob, createAndStartBatchJob, recoverStaleJobs } from './jobs.js';
 import {
+  addResourceSchema,
+  addTimetableEntrySchema,
   adversarialSchema,
   applyRequestSchema,
   chaosBatchSchema,
@@ -35,6 +37,7 @@ import {
   optionalAdminAuth,
   optimizerSchema,
   rollbackSchema,
+  toggleAvailabilitySchema,
 } from './security.js';
 import { StateRepository, createStateRepository } from './storage.js';
 
@@ -315,6 +318,215 @@ app.post('/api/reset', optionalAdminAuth, async (_req, res) => {
     console.error('Reset error:', err);
     res.status(500).json({ error: 'Failed to reset timetable.' });
   }
+});
+
+// ==========================================================
+// Timetable, Resource & Availability Management (CRUD)
+// ==========================================================
+
+app.post('/api/resources', optionalAdminAuth, async (req, res) => {
+  try {
+    const parsed = addResourceSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid resource data.' });
+      return;
+    }
+    const { name, type, roomKind, preferredSubjects = [] } = parsed.data;
+    if (type === 'room' && !roomKind) {
+      res.status(400).json({ error: 'Specify classroom or lab for a room resource.' });
+      return;
+    }
+    const state = await repo.load();
+    const slug = name
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/(^-|-$)/g, '');
+    const id = type === 'room' && !slug.startsWith('room-') && !slug.startsWith('lab-')
+      ? `${roomKind}-${slug}`
+      : slug || `res-${crypto.randomUUID().slice(0, 6)}`;
+
+    if (state.resources.some((r) => r.id === id || r.name.toLowerCase() === name.toLowerCase())) {
+      res.status(409).json({ error: `Resource "${name}" already exists.` });
+      return;
+    }
+
+    const aliases = [name.toLowerCase()];
+    if (type === 'teacher') {
+      aliases.push(`${name.toLowerCase()} sir`, `${name.toLowerCase()} madam`, `prof ${name.toLowerCase()}`);
+    } else if (roomKind === 'classroom') {
+      aliases.push(`room ${name.toLowerCase()}`);
+    }
+
+    state.resources.push({
+      id,
+      name,
+      aliases,
+      type,
+      ...(type === 'room' ? { roomKind } : { preferredSubjects }),
+    });
+    await repo.save(state);
+    const validation = validateTimetable(
+      state.currentTimetable,
+      state.resources,
+      state.freeAvailability,
+      state.activeDisruptions
+    );
+    res.status(201).json({ state, validation });
+  } catch (err) {
+    console.error('Add resource error:', err);
+    res.status(500).json({ error: 'Failed to add resource.' });
+  }
+});
+
+app.delete('/api/resources/:id', optionalAdminAuth, async (req, res) => {
+  try {
+    const id = req.params.id;
+    const state = await repo.load();
+    const idx = state.resources.findIndex((r) => r.id === id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Resource not found.' });
+      return;
+    }
+    const assigned = state.currentTimetable.find(
+      (e) => e.teacherId === id || e.roomId === id
+    );
+    if (assigned) {
+      res.status(409).json({
+        error: `Cannot remove "${state.resources[idx].name}" while assigned to ${assigned.className} ${assigned.subject}.`,
+      });
+      return;
+    }
+    state.resources.splice(idx, 1);
+    state.freeAvailability = state.freeAvailability.filter((a) => a.resourceId !== id);
+    state.activeDisruptions = state.activeDisruptions.filter((d) => d.resourceId !== id);
+    await repo.save(state);
+    const validation = validateTimetable(
+      state.currentTimetable,
+      state.resources,
+      state.freeAvailability,
+      state.activeDisruptions
+    );
+    res.json({ state, validation });
+  } catch (err) {
+    console.error('Delete resource error:', err);
+    res.status(500).json({ error: 'Failed to delete resource.' });
+  }
+});
+
+app.put('/api/availability', optionalAdminAuth, async (req, res) => {
+  try {
+    const parsed = toggleAvailabilitySchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid availability update.' });
+      return;
+    }
+    const { resourceId, slot, free } = parsed.data;
+    const state = await repo.load();
+    if (!state.resources.some((r) => r.id === resourceId)) {
+      res.status(404).json({ error: 'Resource not found.' });
+      return;
+    }
+    const exists = state.freeAvailability.some(
+      (a) => a.resourceId === resourceId && a.slot === slot
+    );
+    if (free && !exists) {
+      state.freeAvailability.push({ resourceId, slot });
+    } else if (!free && exists) {
+      state.freeAvailability = state.freeAvailability.filter(
+        (a) => !(a.resourceId === resourceId && a.slot === slot)
+      );
+    }
+    await repo.save(state);
+    const validation = validateTimetable(
+      state.currentTimetable,
+      state.resources,
+      state.freeAvailability,
+      state.activeDisruptions
+    );
+    res.json({ state, validation });
+  } catch (err) {
+    console.error('Availability update error:', err);
+    res.status(500).json({ error: 'Failed to update availability.' });
+  }
+});
+
+app.post('/api/timetable', optionalAdminAuth, async (req, res) => {
+  try {
+    const parsed = addTimetableEntrySchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid lecture entry.' });
+      return;
+    }
+    const { slot, className, subject, teacherId, roomId, requiresLab } = parsed.data;
+    const state = await repo.load();
+    const newEntry = {
+      id: `tt-${crypto.randomUUID().slice(0, 6)}`,
+      slot,
+      className,
+      subject,
+      teacherId,
+      roomId,
+      requiresLab,
+      originalSlot: slot,
+      originalTeacherId: teacherId,
+      originalRoomId: roomId,
+      status: 'unchanged' as const,
+    };
+
+    const nextTimetable = [...state.currentTimetable, newEntry];
+    const validation = validateTimetable(
+      nextTimetable,
+      state.resources,
+      state.freeAvailability,
+      state.activeDisruptions
+    );
+    if (!validation.valid) {
+      res.status(422).json({
+        error: validation.errors[0] || 'Entry violates scheduling constraints.',
+        validation,
+      });
+      return;
+    }
+
+    state.currentTimetable = nextTimetable;
+    state.baseTimetable = [...state.baseTimetable, { ...newEntry }];
+    await repo.save(state);
+    res.status(201).json({ state, validation });
+  } catch (err) {
+    console.error('Add timetable entry error:', err);
+    res.status(500).json({ error: 'Failed to add lecture entry.' });
+  }
+});
+
+app.delete('/api/timetable/:id', optionalAdminAuth, async (req, res) => {
+  try {
+    const id = req.params.id;
+    const state = await repo.load();
+    const before = state.currentTimetable.length;
+    state.currentTimetable = state.currentTimetable.filter((e) => e.id !== id);
+    state.baseTimetable = state.baseTimetable.filter((e) => e.id !== id);
+    if (state.currentTimetable.length === before) {
+      res.status(404).json({ error: 'Timetable entry not found.' });
+      return;
+    }
+    await repo.save(state);
+    const validation = validateTimetable(
+      state.currentTimetable,
+      state.resources,
+      state.freeAvailability,
+      state.activeDisruptions
+    );
+    res.json({ state, validation });
+  } catch (err) {
+    console.error('Delete timetable entry error:', err);
+    res.status(500).json({ error: 'Failed to delete lecture entry.' });
+  }
+});
+
+app.get('/api/timetable/export', async (_req, res) => {
+  const state = await repo.load();
+  res.setHeader('Content-Disposition', 'attachment; filename="classrescue-timetable.json"');
+  res.json(state);
 });
 
 // ==========================================================

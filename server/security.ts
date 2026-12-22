@@ -102,6 +102,28 @@ export const explainSchema = z.object({
   thresholdPct: z.number().min(1).max(100).optional(),
 });
 
+export const addResourceSchema = z.object({
+  name: z.string().trim().min(1, 'Resource name is required.').max(60),
+  type: z.enum(['teacher', 'room']),
+  roomKind: z.enum(['classroom', 'lab']).optional(),
+  preferredSubjects: z.array(z.string().trim().min(1).max(60)).optional(),
+});
+
+export const toggleAvailabilitySchema = z.object({
+  resourceId: z.string().min(1),
+  slot: timeSlotSchema,
+  free: z.boolean(),
+});
+
+export const addTimetableEntrySchema = z.object({
+  slot: timeSlotSchema,
+  className: z.string().trim().min(1, 'Class name is required.').max(40),
+  subject: z.string().trim().min(1, 'Subject is required.').max(60),
+  teacherId: z.string().min(1),
+  roomId: z.string().min(1),
+  requiresLab: z.boolean().default(false),
+});
+
 /**
  * Sliding-window in-memory rate limiter (per IP).
  */
