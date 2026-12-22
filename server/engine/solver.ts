@@ -6,6 +6,7 @@ import {
   ChangeProposal,
   Disruption,
   ORDERED_SLOTS,
+  RecoveryStrategy,
   Resource,
   SLOT_LABELS,
   SLOT_SHORT_LABELS,
@@ -31,10 +32,59 @@ interface Candidate {
 }
 
 interface SearchState {
-  assignments: Map<string, Candidate | null>; // null => unresolvable
+  assignments: Map<string, Candidate | null>;
   solvedCount: number;
   totalScore: number;
 }
+
+export interface StrategyWeights {
+  label: string;
+  description: string;
+  teacherChangePenalty: number;
+  roomChangePenalty: number;
+  timeShiftPenalty: number;
+  subjectAffinityBonus: number;
+  teacherLoadPenalty: number;
+}
+
+export const STRATEGY_WEIGHTS: Record<RecoveryStrategy, StrategyWeights> = {
+  balanced: {
+    label: 'Balanced Recovery',
+    description: 'Default minimum disruption score balancing teacher continuity, room stability, and faculty workload.',
+    teacherChangePenalty: 10,
+    roomChangePenalty: 10,
+    timeShiftPenalty: 50,
+    subjectAffinityBonus: 3,
+    teacherLoadPenalty: 1,
+  },
+  minimum_changes: {
+    label: 'Minimum Timetable Changes',
+    description: 'Strictly minimizes number of edited fields and time shifts, keeping schedules visually close to original.',
+    teacherChangePenalty: 10,
+    roomChangePenalty: 10,
+    timeShiftPenalty: 60,
+    subjectAffinityBonus: 1,
+    teacherLoadPenalty: 0,
+  },
+  student_first: {
+    label: 'Student-First Recovery',
+    description: 'Heavily penalizes moving class times or rooms so students avoid waiting gaps and room hunting.',
+    teacherChangePenalty: 8,
+    roomChangePenalty: 22,
+    timeShiftPenalty: 85,
+    subjectAffinityBonus: 4,
+    teacherLoadPenalty: 0,
+  },
+  faculty_first: {
+    label: 'Faculty-First Recovery',
+    description: 'Strongly preserves assigned faculty and distributes extra substitutions toward less-loaded teachers.',
+    teacherChangePenalty: 35,
+    roomChangePenalty: 6,
+    timeShiftPenalty: 38,
+    subjectAffinityBonus: 5,
+    teacherLoadPenalty: 5,
+  },
+};
 
 function getResource(resources: Resource[], id: string): Resource {
   return resources.find((r) => r.id === id)!;
@@ -46,7 +96,8 @@ function explainCandidate(
   teacher: Resource,
   room: Resource,
   wasPriorFixBroken: boolean,
-  activeLoad: Map<string, number>
+  activeLoad: Map<string, number>,
+  strategy: RecoveryStrategy
 ): { kind: ChangeKind; reason: string } {
   const sameSlot = slot === entry.slot;
   const sameTeacher = teacher.id === entry.teacherId;
@@ -84,41 +135,43 @@ function explainCandidate(
     }
   }
 
+  const strategyTag = strategy !== 'balanced' ? ` [${STRATEGY_WEIGHTS[strategy].label}]` : '';
+
   if (wasPriorFixBroken) {
     return {
       kind: 'repair',
-      reason: `Repaired earlier fix: ${reasons.join('; ')}.`,
+      reason: `Repaired earlier fix: ${reasons.join('; ')}.${strategyTag}`,
     };
   }
 
   if (!sameSlot) {
     return {
       kind: 'time_shift',
-      reason: `${reasons.join('; ')}.`,
+      reason: `${reasons.join('; ')}.${strategyTag}`,
     };
   }
 
   if (!sameTeacher && !sameRoom) {
-    return { kind: 'teacher_and_room_swap', reason: `${reasons.join('; ')}.` };
+    return { kind: 'teacher_and_room_swap', reason: `${reasons.join('; ')}.${strategyTag}` };
   }
   if (!sameTeacher) {
-    return { kind: 'teacher_swap', reason: `${reasons.join('; ')}.` };
+    return { kind: 'teacher_swap', reason: `${reasons.join('; ')}.${strategyTag}` };
   }
-  return { kind: 'room_swap', reason: `${reasons.join('; ')}.` };
+  return { kind: 'room_swap', reason: `${reasons.join('; ')}.${strategyTag}` };
 }
 
 function buildUnresolvableExplanation(
   entry: TimetableEntry,
-  disruption: Disruption,
+  disruptions: Disruption[],
   resources: Resource[],
   freeAvailability: AvailabilityEntry[],
-  allDisruptions: Disruption[],
   currentTimetable: TimetableEntry[]
 ): UnresolvableDetail {
   const availabilitySet = buildAvailabilitySet(freeAvailability);
-  const disruptionSet = buildDisruptionSet(allDisruptions);
+  const disruptionSet = buildDisruptionSet(disruptions);
   const teachers = resources.filter((r) => r.type === 'teacher');
   const rooms = resources.filter((r) => r.type === 'room');
+  const disNames = disruptions.map((d) => d.resourceName).join(', ');
 
   const reasons: string[] = [];
   const suggestions: string[] = [];
@@ -130,7 +183,12 @@ function buildUnresolvableExplanation(
         .filter((r) =>
           isResourceAvailableForEntry(r.id, slot, entry, availabilitySet, disruptionSet)
         )
-        .filter((r) => !currentTimetable.some((e) => e.id !== entry.id && e.status !== 'unresolvable' && e.slot === slot && e.roomId === r.id))
+        .filter(
+          (r) =>
+            !currentTimetable.some(
+              (e) => e.id !== entry.id && e.status !== 'unresolvable' && e.slot === slot && e.roomId === r.id
+            )
+        )
         .map((r) => `${r.name} at ${SLOT_SHORT_LABELS[slot]}`)
     );
 
@@ -138,7 +196,9 @@ function buildUnresolvableExplanation(
       reasons.push(
         `No lab room is free and operational in any time slot (Lab sessions cannot be moved into an ordinary classroom).`
       );
-      suggestions.push('Convert to a theory/problem-solving session in a free classroom (e.g., Room 303) if approved by the HOD.');
+      suggestions.push(
+        'Convert to a theory/problem-solving session in a free classroom (e.g., Room 303) if approved by the HOD.'
+      );
       suggestions.push('Postpone or reschedule the lab session to the next working day.');
     } else {
       reasons.push(
@@ -152,7 +212,12 @@ function buildUnresolvableExplanation(
         .filter((t) =>
           isResourceAvailableForEntry(t.id, slot, entry, availabilitySet, disruptionSet)
         )
-        .filter((t) => !currentTimetable.some((e) => e.id !== entry.id && e.status !== 'unresolvable' && e.slot === slot && e.teacherId === t.id))
+        .filter(
+          (t) =>
+            !currentTimetable.some(
+              (e) => e.id !== entry.id && e.status !== 'unresolvable' && e.slot === slot && e.teacherId === t.id
+            )
+        )
         .map((t) => `${t.name} at ${SLOT_SHORT_LABELS[slot]}`)
     );
 
@@ -161,13 +226,18 @@ function buildUnresolvableExplanation(
         .filter((r) =>
           isResourceAvailableForEntry(r.id, slot, entry, availabilitySet, disruptionSet)
         )
-        .filter((r) => !currentTimetable.some((e) => e.id !== entry.id && e.status !== 'unresolvable' && e.slot === slot && e.roomId === r.id))
+        .filter(
+          (r) =>
+            !currentTimetable.some(
+              (e) => e.id !== entry.id && e.status !== 'unresolvable' && e.slot === slot && e.roomId === r.id
+            )
+        )
         .map((r) => `${r.name} at ${SLOT_SHORT_LABELS[slot]}`)
     );
 
     if (freeTeachers.length === 0) {
       reasons.push(
-        `No free teacher is available in any valid period after accounting for ${disruption.resourceName}'s unavailability and existing classes.`
+        `No free teacher is available in any valid period after accounting for ${disNames} unavailability and existing classes.`
       );
       suggestions.push('Cancel/merge the lecture or invite a guest/visiting faculty member.');
       suggestions.push('Use this slot for supervised self-study or tutorial practice.');
@@ -192,22 +262,28 @@ function buildUnresolvableExplanation(
   };
 }
 
-export function solveDisruption(
+/**
+ * Solves one or more simultaneous disruptions against a timetable snapshot without mutating it.
+ * Used by both Live Rescue (`solveDisruption`) and Chaos Simulator / Optimizer.
+ */
+export function solveDisruptionsBatch(
   currentTimetable: TimetableEntry[],
   activeDisruptions: Disruption[],
-  newDisruption: Disruption,
+  newDisruptions: Disruption[],
   resources: Resource[],
-  freeAvailability: AvailabilityEntry[]
+  freeAvailability: AvailabilityEntry[],
+  strategy: RecoveryStrategy = 'balanced'
 ): AnalysisResponse {
-  const allDisruptions = [...activeDisruptions, newDisruption];
+  const weights = STRATEGY_WEIGHTS[strategy] ?? STRATEGY_WEIGHTS.balanced;
+  const allDisruptions = [...activeDisruptions, ...newDisruptions];
   const availabilitySet = buildAvailabilitySet(freeAvailability);
   const disruptionSet = buildDisruptionSet(allDisruptions);
-  const newDisruptionSet = buildDisruptionSet([newDisruption]);
+  const newDisruptionSet = buildDisruptionSet(newDisruptions);
+  const primaryDisruption = newDisruptions[0];
 
   const teachers = resources.filter((r) => r.type === 'teacher');
   const rooms = resources.filter((r) => r.type === 'room');
 
-  // Identify entries affected by the new disruption OR previously left unresolvable
   const affectedEntries: TimetableEntry[] = [];
   const fixedEntries: TimetableEntry[] = [];
   const brokenPriorFixIds = new Set<string>();
@@ -237,7 +313,6 @@ export function solveDisruption(
     }
   }
 
-  // No class is affected at all!
   if (affectedEntries.length === 0) {
     const validation = validateTimetable(
       currentTimetable,
@@ -245,10 +320,11 @@ export function solveDisruption(
       freeAvailability,
       allDisruptions
     );
+    const label = newDisruptions.map((d) => `${d.resourceName} (${d.scopeDescription})`).join(', ');
     return {
       status: 'no_impact',
-      rawText: newDisruption.rawText,
-      disruption: newDisruption,
+      rawText: primaryDisruption?.rawText ?? label,
+      disruption: primaryDisruption,
       affectedEntries: [],
       brokenPriorFixes: [],
       changes: [],
@@ -256,20 +332,20 @@ export function solveDisruption(
       validation,
       disruptionScore: 0,
       notices: [],
-      summary: `${newDisruption.resourceName} is unavailable (${newDisruption.scopeDescription}), but no scheduled class is affected. Today's timetable remains valid.`,
-      parserSource: newDisruption.parserSource,
+      summary: `${label} unavailable, but no scheduled class is affected. Today's timetable remains valid.`,
+      parserSource: primaryDisruption?.parserSource ?? 'deterministic',
       unresolvableDetails: [],
-      canApply: true, // Persist disruption so future fixes never assign this resource!
+      strategy,
+      canApply: true,
+      isIncomplete: false,
     };
   }
 
-  // Compute current workload per teacher from fixed entries for gentle load balancing
   const teacherLoad = new Map<string, number>();
   for (const e of fixedEntries) {
     teacherLoad.set(e.teacherId, (teacherLoad.get(e.teacherId) ?? 0) + 1);
   }
 
-  // Generate candidate valid assignments for each affected entry
   const candidateMap = new Map<string, Candidate[]>();
 
   for (const entry of affectedEntries) {
@@ -277,7 +353,6 @@ export function solveDisruption(
     const wasBroken = brokenPriorFixIds.has(entry.id);
 
     for (const slot of ORDERED_SLOTS) {
-      // Check fixed-entry class clash first
       if (fixedEntries.some((f) => f.slot === slot && f.className === entry.className)) {
         continue;
       }
@@ -301,21 +376,18 @@ export function solveDisruption(
             continue;
           }
 
-          // Minimum Disruption Score (lower is better)
           let score = 0;
-          if (teacher.id !== entry.teacherId) score += 10;
-          if (room.id !== entry.roomId) score += 10;
-          if (slot !== entry.slot) score += 50; // Prefer same-slot swap before shifting time!
+          if (teacher.id !== entry.teacherId) score += weights.teacherChangePenalty;
+          if (room.id !== entry.roomId) score += weights.roomChangePenalty;
+          if (slot !== entry.slot) score += weights.timeShiftPenalty;
 
-          // Soft preferences (tiny weights — never sacrifice a hard rule)
           if (teacher.preferredSubjects?.includes(entry.subject)) {
-            score -= 3;
+            score -= weights.subjectAffinityBonus;
           }
           if (teacher.id !== entry.teacherId) {
-            score += teacherLoad.get(teacher.id) ?? 0; // Gentle preference for less-loaded teacher
+            score += (teacherLoad.get(teacher.id) ?? 0) * weights.teacherLoadPenalty;
           }
 
-          // Ensure non-negative base score
           score = Math.max(1, score);
 
           const { kind, reason } = explainCandidate(
@@ -324,7 +396,8 @@ export function solveDisruption(
             teacher,
             room,
             wasBroken,
-            teacherLoad
+            teacherLoad,
+            strategy
           );
 
           candidates.push({
@@ -339,19 +412,16 @@ export function solveDisruption(
       }
     }
 
-    // Sort best candidates first for faster branch-and-bound
     candidates.sort((a, b) => a.score - b.score);
     candidateMap.set(entry.id, candidates);
   }
 
-  // Exact backtracking search: maximize solvedCount, then minimize totalScore
   let best: SearchState = {
     assignments: new Map(),
     solvedCount: -1,
     totalScore: Number.POSITIVE_INFINITY,
   };
 
-  // Track occupancy of assigned affected entries during search
   const usedTeacher = new Set<string>();
   const usedClass = new Set<string>();
   const usedRoom = new Set<string>();
@@ -359,7 +429,6 @@ export function solveDisruption(
 
   function dfs(index: number, solvedCount: number, totalScore: number) {
     const remaining = affectedEntries.length - index;
-    // Prune branches that cannot beat current best solvedCount
     if (solvedCount + remaining < best.solvedCount) return;
     if (solvedCount + remaining === best.solvedCount && totalScore >= best.totalScore) return;
 
@@ -380,7 +449,6 @@ export function solveDisruption(
     const entry = affectedEntries[index];
     const candidates = candidateMap.get(entry.id) ?? [];
 
-    // Try all valid candidates first
     for (const c of candidates) {
       const tKey = `${c.teacherId}@${c.slot}`;
       const cKey = `${entry.className}@${c.slot}`;
@@ -403,7 +471,6 @@ export function solveDisruption(
       current.delete(entry.id);
     }
 
-    // Fallback branch: leave this entry unresolvable (allows partial solutions!)
     current.set(entry.id, null);
     dfs(index + 1, solvedCount, totalScore);
     current.delete(entry.id);
@@ -411,7 +478,6 @@ export function solveDisruption(
 
   dfs(0, 0, 0);
 
-  // Build proposed timetable and change proposals
   const proposedTimetable: TimetableEntry[] = [];
   const changes: ChangeProposal[] = [];
   const unresolvableDetails: UnresolvableDetail[] = [];
@@ -431,10 +497,9 @@ export function solveDisruption(
     if (!choice) {
       const detail = buildUnresolvableExplanation(
         entry,
-        newDisruption,
+        newDisruptions,
         resources,
         freeAvailability,
-        allDisruptions,
         currentTimetable
       );
       unresolvableDetails.push(detail);
@@ -443,7 +508,7 @@ export function solveDisruption(
         ...entry,
         status: 'unresolvable',
         changeReason: detail.reason,
-        lastModifiedByDisruptionId: newDisruption.id,
+        lastModifiedByDisruptionId: primaryDisruption?.id,
       });
 
       changes.push({
@@ -465,7 +530,7 @@ export function solveDisruption(
         roomId: choice.roomId,
         status: wasBroken ? 'repaired' : 'modified',
         changeReason: choice.reason,
-        lastModifiedByDisruptionId: newDisruption.id,
+        lastModifiedByDisruptionId: primaryDisruption?.id,
       });
 
       changes.push({
@@ -482,7 +547,6 @@ export function solveDisruption(
     }
   }
 
-  // Independent deterministic validation on proposed timetable
   const validation = validateTimetable(
     proposedTimetable,
     resources,
@@ -491,7 +555,6 @@ export function solveDisruption(
   );
 
   const notices = generateStudentNotices(changes, resources);
-
   const solvedCount = changes.filter((c) => c.kind !== 'unresolvable').length;
   const unresolvableCount = unresolvableDetails.length;
 
@@ -519,8 +582,8 @@ export function solveDisruption(
 
   return {
     status,
-    rawText: newDisruption.rawText,
-    disruption: newDisruption,
+    rawText: primaryDisruption?.rawText ?? '',
+    disruption: primaryDisruption,
     affectedEntries,
     brokenPriorFixes,
     changes,
@@ -529,8 +592,28 @@ export function solveDisruption(
     disruptionScore: best.totalScore === Number.POSITIVE_INFINITY ? 0 : best.totalScore,
     notices,
     summary,
-    parserSource: newDisruption.parserSource,
+    parserSource: primaryDisruption?.parserSource ?? 'deterministic',
     unresolvableDetails,
+    strategy,
     canApply: validation.valid,
+    isIncomplete: unresolvableCount > 0,
   };
+}
+
+export function solveDisruption(
+  currentTimetable: TimetableEntry[],
+  activeDisruptions: Disruption[],
+  newDisruption: Disruption,
+  resources: Resource[],
+  freeAvailability: AvailabilityEntry[],
+  strategy: RecoveryStrategy = 'balanced'
+): AnalysisResponse {
+  return solveDisruptionsBatch(
+    currentTimetable,
+    activeDisruptions,
+    [newDisruption],
+    resources,
+    freeAvailability,
+    strategy
+  );
 }

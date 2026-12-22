@@ -64,6 +64,12 @@ export interface TimetableEntry {
 
 export type ParserSource = 'gemini' | 'groq' | 'deterministic';
 
+export type RecoveryStrategy =
+  | 'balanced'
+  | 'minimum_changes'
+  | 'student_first'
+  | 'faculty_first';
+
 export interface ParsedDisruptionInput {
   understood: boolean;
   resourceId?: string;
@@ -159,8 +165,11 @@ export interface AnalysisResponse {
   summary: string;
   parserSource: ParserSource;
   unresolvableDetails: UnresolvableDetail[];
-  /** Signed/unique token or copy of proposal ready to commit */
+  strategy?: RecoveryStrategy;
+  /** True only when hard validation passed. Note: partial/no_solution explicitly requires coordinator acknowledgement. */
   canApply: boolean;
+  /** True when at least one affected session remains unresolved. */
+  isIncomplete?: boolean;
 }
 
 export interface ChangeLogEntry {
@@ -175,6 +184,9 @@ export interface ChangeLogEntry {
   notices: Notice[];
   brokenPriorFixes: string[];
   status: AnalysisStatus;
+  strategy?: RecoveryStrategy;
+  snapshot?: TimetableEntry[];
+  activeDisruptionsSnapshot?: Disruption[];
 }
 
 export interface AppState {
@@ -187,4 +199,268 @@ export interface AppState {
   activeDisruptions: Disruption[];
   history: ChangeLogEntry[];
   updatedAt: string;
+}
+
+// ==========================================================
+// ClassRescue X — Chaos Simulator, Analytics, Radar, Optimizer
+// ==========================================================
+
+export type ChaosCategory = 'faculty_absence' | 'room_unavailability' | 'lab_failure';
+
+export interface ScenarioEvent {
+  resourceId: string;
+  resourceName: string;
+  resourceType: ResourceType;
+  affectedSlots: TimeSlot[];
+  category: ChaosCategory;
+  label: string;
+}
+
+export interface ChaosScenario {
+  id: string;
+  name: string;
+  description: string;
+  source: 'manual' | 'random' | 'adversarial' | 'ai_nl';
+  seed?: number;
+  baselineVersion: number;
+  severity: number;
+  events: ScenarioEvent[];
+  config: Record<string, unknown>;
+  createdAt: string;
+}
+
+export type SimulationOutcome =
+  | 'full_recovery'
+  | 'partial_recovery'
+  | 'unrecoverable'
+  | 'no_impact';
+
+export interface SimulationResult {
+  id: string;
+  runId: string;
+  scenarioId: string;
+  scenarioName: string;
+  severity: number;
+  seed?: number;
+  events: ScenarioEvent[];
+  outcome: SimulationOutcome;
+  validationPassed: boolean;
+  affectedSessions: number;
+  recoveredSessions: number;
+  unresolvedSessions: number;
+  recoveryCost: number;
+  timetableChanges: number;
+  executionMs: number;
+  strategy: RecoveryStrategy;
+  changes: ChangeProposal[];
+  unresolvableDetails: UnresolvableDetail[];
+  notices: Notice[];
+  summary: string;
+  createdAt: string;
+}
+
+export type SimulationJobStatus =
+  | 'queued'
+  | 'running'
+  | 'completed'
+  | 'failed'
+  | 'cancelled';
+
+export type SimulationJobKind = 'single' | 'batch' | 'adversarial' | 'optimizer';
+
+export interface SimulationJob {
+  id: string;
+  name: string;
+  kind: SimulationJobKind;
+  status: SimulationJobStatus;
+  seed?: number;
+  baselineVersion: number;
+  strategy: RecoveryStrategy;
+  totalScenarios: number;
+  completedScenarios: number;
+  config: Record<string, unknown>;
+  summary?: Record<string, unknown>;
+  errorMessage?: string;
+  startedAt?: string;
+  completedAt?: string;
+  createdAt: string;
+}
+
+export interface AdversarialFinding {
+  rank: number;
+  scenario: ChaosScenario;
+  result: SimulationResult;
+  proofStatus: 'proven_minimal' | 'bounded_heuristic';
+  explanation: string;
+}
+
+export interface AdversarialReport {
+  runId: string;
+  searchLimits: {
+    maxCombinationSize: number;
+    evaluatedCombinations: number;
+    totalPossibleInScope: number;
+    exhaustive: boolean;
+  };
+  minimalInfeasible: AdversarialFinding[];
+  worstCaseCost: AdversarialFinding[];
+  vulnerableResources: {
+    resourceId: string;
+    resourceName: string;
+    resourceType: ResourceType;
+    failureAppearances: number;
+    totalAppearances: number;
+    failureRatePct: number;
+  }[];
+  summary: string;
+  createdAt: string;
+}
+
+export interface BreakingPointStep {
+  severity: number;
+  scenariosTested: number;
+  feasibilityRatePct: number;
+  sessionRecoveryRatePct: number;
+  avgRecoveryCost: number;
+  breachesThreshold: boolean;
+}
+
+export interface ResilienceAnalytics {
+  totalRuns: number;
+  totalScenariosEvaluated: number;
+  sessionRecoveryRatePct: number;
+  wholeScenarioFeasibilityRatePct: number;
+  partialRecoveryRatePct: number;
+  unrecoverableRatePct: number;
+  noImpactRatePct: number;
+  avgRecoveryCost: number;
+  worstCaseRecoveryCost: number;
+  avgTimetableChanges: number;
+  avgExecutionMs: number;
+  thresholdPct: number;
+  breakingPointSeverity: number | null;
+  breakingPointCurve: BreakingPointStep[];
+  outcomeDistribution: {
+    full_recovery: number;
+    partial_recovery: number;
+    unrecoverable: number;
+    no_impact: number;
+  };
+  bottleneckResources: {
+    resourceId: string;
+    resourceName: string;
+    resourceType: ResourceType;
+    roomKind?: RoomKind;
+    scenariosAppeared: number;
+    failedScenarios: number;
+    failureFrequencyPct: number;
+    avgCostWhenInvolved: number;
+  }[];
+  hardestScenarios: SimulationResult[];
+  costTrend: {
+    index: number;
+    scenarioName: string;
+    recoveryCost: number;
+    outcome: SimulationOutcome;
+    severity: number;
+  }[];
+}
+
+export interface RadarNode {
+  id: string;
+  label: string;
+  kind: 'teacher' | 'room' | 'lab' | 'class' | 'subject' | 'slot';
+  dependencyCount: number;
+  riskScore: number;
+  isSpof: boolean;
+}
+
+export interface RadarEdge {
+  source: string;
+  target: string;
+  relation: 'teaches' | 'uses_room' | 'scheduled_at' | 'attends' | 'free_at';
+  entryId?: string;
+}
+
+export interface ResourceRiskDetail {
+  resourceId: string;
+  resourceName: string;
+  resourceType: ResourceType;
+  roomKind?: RoomKind;
+  scheduledSessions: number;
+  freeSlots: number;
+  spareAlternativesAtUsedSlots: number;
+  isSinglePointOfFailure: boolean;
+  structuralScore: number;
+  simulationScore: number | null;
+  simulationSamples: number;
+  failureRatePct: number | null;
+  finalRiskScore: number;
+  impactedClasses: string[];
+  impactedSubjects: string[];
+  formulaBreakdown: string;
+}
+
+export interface ImpactRadarReport {
+  nodes: RadarNode[];
+  edges: RadarEdge[];
+  resourceRisks: ResourceRiskDetail[];
+  spofResources: string[];
+  totalSimulationSamples: number;
+  formulaDocumented: string;
+}
+
+export interface StudentExperienceMetrics {
+  unexpectedFreePeriods: number;
+  maxConsecutiveLectures: number;
+  roomChangesPerClass: Record<string, number>;
+  totalRoomChanges: number;
+  earlyLateSessions: number;
+  changesPerClass: Record<string, number>;
+  totalInconvenienceD: number;
+}
+
+export interface ObjectiveWeights {
+  alpha: number; // Inconvenience D(T)
+  beta: number;  // ExpectedRecoveryCost(T)
+  gamma: number; // WorstCaseRecoveryCost(T)
+}
+
+export interface OptimizerCandidate {
+  id: string;
+  strategy: RecoveryStrategy;
+  label: string;
+  timetable: TimetableEntry[];
+  validation: ValidationResult;
+  changes: ChangeProposal[];
+  studentMetrics: StudentExperienceMetrics;
+  inconvenienceD: number;
+  expectedRecoveryCost: number;
+  worstCaseRecoveryCost: number;
+  objectiveJ: number;
+  feasibilityRatePct: number;
+  optimalityNote: string;
+  explanation: string;
+}
+
+export interface OptimizerReport {
+  weights: ObjectiveWeights;
+  formula: string;
+  testedScenarioCount: number;
+  candidates: OptimizerCandidate[];
+  bestStrategy: RecoveryStrategy;
+  tradeOffSummary: string;
+  unrecoverableInBaseline: boolean;
+}
+
+export interface ChaosStore {
+  scenarios: ChaosScenario[];
+  jobs: SimulationJob[];
+  results: SimulationResult[];
+  adversarialReports: AdversarialReport[];
+  optimizerRuns: {
+    id: string;
+    timestamp: string;
+    report: OptimizerReport;
+  }[];
 }
