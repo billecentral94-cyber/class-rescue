@@ -132,6 +132,21 @@ export class SupabaseRepository implements StateRepository {
   }
 
   async save(state: AppState): Promise<void> {
+    // 1. Sync resources (teachers, classrooms, labs)
+    if (state.resources.length > 0) {
+      const resourceRows = state.resources.map((r) => ({
+        id: r.id,
+        name: r.name,
+        aliases: r.aliases ?? [],
+        type: r.type,
+        room_kind: r.type === 'room' ? (r.roomKind ?? 'classroom') : null,
+        preferred_subjects: r.preferredSubjects ?? [],
+      }));
+      const resUpsert = await this.client.from('resources').upsert(resourceRows);
+      if (resUpsert.error) throw new Error(`Supabase resources save error: ${resUpsert.error.message}`);
+    }
+
+    // 2. Ensure version snapshot exists (FK target for timetable_entries)
     const verRes = await this.client.from('timetable_versions').upsert({
       version: state.version,
       snapshot: state.currentTimetable,
@@ -141,26 +156,51 @@ export class SupabaseRepository implements StateRepository {
     });
     if (verRes.error) throw new Error(`Supabase version save error: ${verRes.error.message}`);
 
-    const ttRows = state.currentTimetable.map((t) => ({
-      id: t.id,
-      slot: t.slot,
-      class_name: t.className,
-      subject: t.subject,
-      teacher_id: t.teacherId,
-      room_id: t.roomId,
-      requires_lab: t.requiresLab,
-      original_slot: t.originalSlot,
-      original_teacher_id: t.originalTeacherId,
-      original_room_id: t.originalRoomId,
-      status: t.status,
-      change_reason: t.changeReason ?? null,
-      last_modified_by_disruption_id: t.lastModifiedByDisruptionId ?? null,
-      version: state.version,
-      updated_at: new Date().toISOString(),
-    }));
-    const ttRes = await this.client.from('timetable_entries').upsert(ttRows);
-    if (ttRes.error) throw new Error(`Supabase timetable save error: ${ttRes.error.message}`);
+    // 3. Sync timetable_entries (upsert current + remove deleted rows)
+    const existingTt = await this.client.from('timetable_entries').select('id');
+    const keepTtIds = new Set(state.currentTimetable.map((t) => t.id));
+    const removedTtIds = (existingTt.data ?? [])
+      .map((row) => row.id as string)
+      .filter((id) => !keepTtIds.has(id));
+    if (removedTtIds.length > 0) {
+      await this.client.from('timetable_entries').delete().in('id', removedTtIds);
+    }
 
+    if (state.currentTimetable.length > 0) {
+      const ttRows = state.currentTimetable.map((t) => ({
+        id: t.id,
+        slot: t.slot,
+        class_name: t.className,
+        subject: t.subject,
+        teacher_id: t.teacherId,
+        room_id: t.roomId,
+        requires_lab: t.requiresLab,
+        original_slot: t.originalSlot,
+        original_teacher_id: t.originalTeacherId,
+        original_room_id: t.originalRoomId,
+        status: t.status,
+        change_reason: t.changeReason ?? null,
+        last_modified_by_disruption_id: t.lastModifiedByDisruptionId ?? null,
+        version: state.version,
+        updated_at: new Date().toISOString(),
+      }));
+      const ttRes = await this.client.from('timetable_entries').upsert(ttRows);
+      if (ttRes.error) throw new Error(`Supabase timetable save error: ${ttRes.error.message}`);
+    }
+
+    // 4. Sync availability table explicitly (PDF strict rule)
+    const availDel = await this.client.from('availability').delete().neq('slot', '__none__');
+    if (availDel.error) throw new Error(`Supabase availability clear error: ${availDel.error.message}`);
+    if (state.freeAvailability.length > 0) {
+      const availRows = state.freeAvailability.map((a) => ({
+        resource_id: a.resourceId,
+        slot: a.slot,
+      }));
+      const availIns = await this.client.from('availability').insert(availRows);
+      if (availIns.error) throw new Error(`Supabase availability save error: ${availIns.error.message}`);
+    }
+
+    // 5. Sync active disruptions & remove deleted resources safely
     if (state.activeDisruptions.length > 0) {
       const disRows = state.activeDisruptions.map((d) => ({
         id: d.id,
@@ -177,6 +217,16 @@ export class SupabaseRepository implements StateRepository {
       }));
       const disRes = await this.client.from('disruptions').upsert(disRows);
       if (disRes.error) throw new Error(`Supabase disruptions save error: ${disRes.error.message}`);
+    }
+
+    // Remove deleted resources no longer referenced by timetable/availability
+    const existingRes = await this.client.from('resources').select('id');
+    const keepResIds = new Set(state.resources.map((r) => r.id));
+    const removedResIds = (existingRes.data ?? [])
+      .map((row) => row.id as string)
+      .filter((id) => !keepResIds.has(id));
+    if (removedResIds.length > 0) {
+      await this.client.from('resources').delete().in('id', removedResIds);
     }
 
     const latestLog = state.history[0];
@@ -311,9 +361,11 @@ export class SupabaseRepository implements StateRepository {
   }
 
   async saveChaos(store: ChaosStore): Promise<void> {
-    if (store.scenarios.length > 0) {
-      await this.client.from('chaos_scenarios').upsert(
-        store.scenarios.slice(0, 50).map((s) => ({
+    // Save parent rows first (chaos_scenarios & simulation_runs) so FK inserts for results always succeed
+    const scenariosToSave = store.scenarios.slice(0, 150);
+    if (scenariosToSave.length > 0) {
+      const sRes = await this.client.from('chaos_scenarios').upsert(
+        scenariosToSave.map((s) => ({
           id: s.id,
           name: s.name,
           description: s.description,
@@ -325,11 +377,15 @@ export class SupabaseRepository implements StateRepository {
           created_at: s.createdAt,
         }))
       );
+      if (sRes.error) {
+        console.error('Supabase chaos_scenarios upsert error:', sRes.error.message);
+      }
     }
 
-    if (store.jobs.length > 0) {
-      await this.client.from('simulation_runs').upsert(
-        store.jobs.slice(0, 50).map((j) => ({
+    const jobsToSave = store.jobs.slice(0, 80);
+    if (jobsToSave.length > 0) {
+      const jRes = await this.client.from('simulation_runs').upsert(
+        jobsToSave.map((j) => ({
           id: j.id,
           name: j.name,
           kind: j.kind,
@@ -347,11 +403,20 @@ export class SupabaseRepository implements StateRepository {
           created_at: j.createdAt,
         }))
       );
+      if (jRes.error) {
+        console.error('Supabase simulation_runs upsert error:', jRes.error.message);
+      }
     }
 
-    if (store.results.length > 0) {
-      await this.client.from('simulation_results').upsert(
-        store.results.slice(0, 100).map((r) => ({
+    const savedScenarioIds = new Set(scenariosToSave.map((s) => s.id));
+    const savedRunIds = new Set(jobsToSave.map((j) => j.id));
+    const resultsToSave = store.results
+      .slice(0, 150)
+      .filter((r) => savedScenarioIds.has(r.scenarioId) && savedRunIds.has(r.runId));
+
+    if (resultsToSave.length > 0) {
+      const rRes = await this.client.from('simulation_results').upsert(
+        resultsToSave.map((r) => ({
           id: r.id,
           run_id: r.runId,
           scenario_id: r.scenarioId,
@@ -377,6 +442,9 @@ export class SupabaseRepository implements StateRepository {
           created_at: r.createdAt,
         }))
       );
+      if (rRes.error) {
+        console.error('Supabase simulation_results upsert error:', rRes.error.message);
+      }
     }
   }
 }

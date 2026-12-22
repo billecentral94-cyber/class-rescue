@@ -668,7 +668,7 @@ app.post('/api/chaos/adversarial', async (req, res) => {
 
     const store = await repo.loadChaos();
     store.adversarialReports.unshift(report);
-    store.scenarios.unshift(...scenarios.slice(0, 40));
+    store.scenarios.unshift(...scenarios);
     store.results.unshift(...results);
     store.jobs.unshift({
       id: report.runId,
